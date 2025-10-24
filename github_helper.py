@@ -50,9 +50,9 @@ def force_site_rebuild():
       run_command(command=f'cd {repo_path}; git commit --allow-empty -m "Force rebuild of site"')
 
 
-def run_command(command, check=False):
+def run_command(command, check=False, cwd=None, shell=True):
   """Run a shell command and return the output."""
-  result = subprocess.run(command, shell=True, capture_output=True, text=True, check=check)
+  result = subprocess.run(command, shell=shell, capture_output=True, text=True, check=check, cwd=cwd,)
   logging.info(f"{result}\nfrom {command}")
   if result.returncode != 0:
     logging.error(f"Command failed: {command}\n{result.stderr}")
@@ -200,6 +200,110 @@ def batch_and_push_modified(dir_path):
   if batch:
     add_commit_push(batch)
 
+def push_commits_one_by_one(repo_path, remote_name=None, branch_name=None, dry_run=False, no_confirm=False):
+  """
+  Finds pending commits in a repository or submodule and pushes them one by one.
+
+  Args:
+      repo_path (str): The local file system path to the Git repository OR a submodule within a repository.
+      remote_name (str, optional): The name of the remote to push to. Defaults to auto-detection.
+      branch_name (str, optional): The name of the branch. Defaults to the current branch.
+      dry_run (bool, optional): If True, logs the commands without executing them.
+      no_confirm (bool, optional): If True, pushes all commits without asking for confirmation.
+
+  Returns:
+      bool: True if successful, False otherwise.
+  """
+  # 1. More Robust Validation: Works for both standard repos and submodules.
+  if not os.path.isdir(repo_path):
+    logging.error("Provided path '%s' is not a valid directory.", repo_path)
+    return False
+
+  # 'git rev-parse --is-inside-work-tree' is the correct way to check if a directory
+  # is part of any Git repository, including being a submodule.
+  validation_result = run_command(['git', 'rev-parse', '--is-inside-work-tree'], cwd=repo_path, shell=False)
+  if validation_result != 'true':
+    logging.error("Provided path '%s' is not a Git repository or submodule.", repo_path)
+    return False
+
+  logging.info("Operating in repository: %s", os.path.abspath(repo_path))
+
+  # 2. Auto-detect branch and remote (This logic works correctly inside a submodule)
+  if not branch_name:
+    branch_name = run_command(['git', 'rev-parse', '--abbrev-ref', 'HEAD'], cwd=repo_path, shell=False)
+    if not branch_name or branch_name == 'HEAD':
+      logging.error("Could not determine current branch or repository is in a detached HEAD state.")
+      return False
+
+  if not remote_name:
+    remote_name = run_command(['git', 'config', f'branch.{branch_name}.remote'], cwd=repo_path, shell=False)
+    if not remote_name:
+      logging.warning("Could not determine a remote for branch '%s'. Defaulting to 'origin'.", branch_name)
+      remote_name = 'origin'
+
+  logging.info("Target: Pushing to branch '%s' on remote '%s'", branch_name, remote_name)
+
+  # 3. Get the list of pending commits (This logic works correctly inside a submodule)
+  # Ensure the remote is fetched to get an accurate comparison point
+  logging.info("Fetching remote '%s' to ensure refs are up to date...", remote_name)
+  run_command(['git', 'fetch', remote_name], cwd=repo_path, shell=False)
+
+  remote_branch_ref = f'{remote_name}/{branch_name}'
+  commit_hashes_str = run_command(['git', 'rev-list', f'{remote_branch_ref}..{branch_name}'], cwd=repo_path, shell=False)
+
+  if commit_hashes_str is None:
+    logging.warning("Could not find remote branch '%s'. Assuming all local commits are pending.", remote_branch_ref)
+    commit_hashes_str = run_command(['git', 'rev-list', '--reverse', branch_name], cwd=repo_path, shell=False)
+    commit_hashes = commit_hashes_str.splitlines() if commit_hashes_str else []
+  else:
+    commit_hashes = commit_hashes_str.splitlines()[::-1] if commit_hashes_str else []
+
+  if not commit_hashes:
+    logging.info("Branch '%s' is up to date with '%s'. Nothing to push.", branch_name, remote_branch_ref)
+    return True
+
+  total_commits = len(commit_hashes)
+  logging.info("Found %d pending commit(s).", total_commits)
+
+  # 4. Iterate and push each commit
+  for i, commit_hash in enumerate(commit_hashes):
+    commit_msg = run_command(['git', 'log', '-1', '--pretty=%s', commit_hash], cwd=repo_path, shell=False)
+
+    logging.info("-" * 70)
+    logging.info("(%d/%d) Commit: %s", i + 1, total_commits, commit_hash[:12])
+    logging.info("  Message: %s", commit_msg)
+
+    push_command = ['git', 'push', remote_name, f'{commit_hash}:{branch_name}']
+
+    if dry_run:
+      logging.info("  [DRY RUN] Would execute: %s", ' '.join(push_command))
+      continue
+
+    if not no_confirm:
+      response = input("  Push this commit? [Y/n/q] ").lower()
+      if response == 'q':
+        logging.info("Aborting push operation.")
+        return False
+      if response == 'n':
+        logging.info("Skipping commit.")
+        continue
+      if response not in ('y', ''):
+        logging.warning("Invalid response. Skipping commit.")
+        continue
+
+    logging.info("  Pushing...")
+    push_result = run_command(push_command, cwd=repo_path, shell=False)
+    if push_result is None:
+      logging.error("Failed to push commit %s. Aborting.", commit_hash[:12])
+      return False
+
+    logging.info("  Successfully pushed.")
+
+  logging.info("-" * 70)
+  logging.info("All pending commits have been pushed successfully.")
+  return True
+
+
 
 def update_workflow_files(source_dir, file_path, base_dir="/home/vvasuki/gitland/vishvAsa"):
   os.chdir(base_dir)
@@ -242,9 +346,12 @@ if __name__ == '__main__':
   pass
   # set_submodule_branches(sub_dirs=["AgamaH_brAhmaH", "AgamaH_shaivaH"])
   # set_submodule_branches(sub_dirs=["raw_etexts"])
-  run_command_in_subdirs_without_content_mod("ls %s")
+  # run_command_in_subdirs_without_content_mod("ls %s")
   # run_command_in_subdirs_with_content_mod(command="gh api -X PATCH /repos/vishvAsa/%s -F default_branch=content")
   # run_command_in_subdirs_with_content_mod(command="rm %s/.github/workflows/index_pages.yml")
+  push_commits_one_by_one(repo_path="/home/vvasuki/gitland/vishvAsa/rAmAnujIyam/content", no_confirm=True)
+  
+  
   # update_workflow_files(source_dir="vedAH_Rk", file_path=".github/workflows/build.yml")
   # batch_and_push_modified("/home/vvasuki/gitland/sanskrit/raw_etexts")
   # clone_all_with_submods(groups=["xetram"])
